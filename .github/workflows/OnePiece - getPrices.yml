@@ -1,9 +1,10 @@
 name: One Piece - Prices
 
 on:
+  # Avvio demandato a cron-job.org tramite GitHub API workflow_dispatch.
   workflow_dispatch: # manual trigger
-  schedule:
-    - cron: "17 3 * * *" # UTC -> CEST (UTC+2) ~= 05:17 in Europe/Rome (CEST)
+  #schedule:
+  #  - cron: "17 3 * * *" # UTC -> CEST (UTC+2) ~= 05:17 in Europe/Rome (CEST)
 
 jobs:
   run-batches:
