@@ -1,0 +1,273 @@
+name: OnePiece - IG - Generate
+run-name: OnePiece - IG - Generate (${{ inputs.post || 'auto' }})
+
+# Orchestratore unico dei post Instagram (bozze in InstagramPosts, le pubblica OnePiece - IG - PublishContent.yml).
+# Avvio principale: cron-job.org chiama l'API workflow_dispatch alle 03:47 UTC con post=auto. I cron di GitHub partivano
+# con ore di ritardo. Il cron qui sotto e' solo una riserva: con l'anti-duplicati non rigenera se oggi c'e' gia' stato
+# un giro auto.
+#
+# post=auto: lo step "Plan" sceglie gli script del giorno della settimana (ora di Roma); ogni script poi controlla da
+# solo il calendario del mese (generateSealedTierlist.thursday_post / saturday_post / sunday_post / monday_post) e
+# negli altri giorni esce senza fare niente:
+#   lun  monday_rotation                  (Market Movers pump / dump a settimane alterne)
+#   mar  cards_tierlist                   (Top Cards)
+#   mer  market_insight                   (carta da $200 in su)
+#   gio  predictions (1-7), sealed_tierlist (8-14 case, 22-28 box), set_insight (15-21), predictions_recap (29-31)
+#   ven  educational                      (Collector 101)
+#   sab  grade_or_not (2o sabato), pop_report (4o sabato), cards_tierlist (gli altri)
+#   dom  tierlist (2a domenica dei mesi dispari), set_heatmap (2a domenica dei mesi pari), record_sale (le altre)
+# big_pump, big_dump e market_movers non sono in calendario: solo avvio manuale.
+#
+# post=<nome>: genera solo quel post. "force" lo genera anche fuori calendario; "option" e' il parametro del post:
+#   market_insight  -> price_band: USD_200_PLUS | USD_50_200 | PROMO   (vuoto = quella del giorno)
+#   monday_rotation -> pump | dump | promo                             (vuoto = quello del calendario)
+#   sealed_tierlist -> box | case                                      (vuoto = calendario)
+#   set_heatmap     -> 7d | 30d | 90d                                  (vuoto = 30d)
+#   tierlist        -> _id della tierlist                              (vuoto = Main Expansion English)
+on:
+  workflow_dispatch:
+    inputs:
+      post:
+        description: "Post da generare (auto = quelli del giorno)"
+        type: choice
+        options:
+          - auto
+          - monday_rotation
+          - cards_tierlist
+          - market_insight
+          - predictions
+          - sealed_tierlist
+          - set_insight
+          - predictions_recap
+          - educational
+          - grade_or_not
+          - pop_report
+          - record_sale
+          - set_heatmap
+          - tierlist
+          - big_pump
+          - big_dump
+          - market_movers
+        default: auto
+      force:
+        description: "Genera il post scelto anche fuori calendario (ignorato con auto)"
+        type: boolean
+        default: false
+      option:
+        description: "Parametro del post (price_band, pump/dump/promo, box/case, periodo heatmap, _id tierlist)"
+        type: string
+        default: ""
+  schedule:
+    # riserva se cron-job.org non parte
+    - cron: "47 4 * * *"
+
+# i giri auto non si sovrappongono (il secondo aspetta e trova il primo con l'anti-duplicati); quelli manuali di un
+# solo post girano subito
+concurrency:
+  group: ig-generate-${{ (inputs.post || 'auto') == 'auto' && 'auto' || github.run_id }}
+  cancel-in-progress: false
+
+jobs:
+  generate:
+    runs-on: ubuntu-24.04
+    # Educational da solo puo' richiedere circa un'ora
+    timeout-minutes: 180
+    permissions:
+      contents: read
+      actions: read
+
+    env:
+      PYTHONUNBUFFERED: "1"
+      MONGODB_URI: ${{ secrets.MONGODB_URI_ONEPIECE }}
+      MONGODB_DB: ${{ secrets.MONGODB_DB_ONEPIECE }}
+      MONGODB_SALES_URI: ${{ secrets.MONGODB_SALES_URI_ONEPIECE }}
+      MONGODB_SALES_DB: ${{ secrets.MONGODB_SALES_DB_ONEPIECE }}
+      # caption scritte da Claude via Claude Code (abbonamento), vedi private_providers/instagram/aiCaption.py
+      CLAUDE_CODE_OAUTH_TOKEN: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
+      GOOGLE_CLOUD_STORAGE_BUCKET: ${{ secrets.GOOGLE_CLOUD_STORAGE_BUCKET }}
+      GOOGLE_CLOUD_STORAGE_SERVICE_ACCOUNT_B64: ${{ secrets.GOOGLE_CLOUD_STORAGE_SERVICE_ACCOUNT_B64 }}
+      INSTAGRAM_POST_INITIAL_STATUS: draft
+      EMAIL_ADDRESS: ${{ secrets.EMAIL_ADDRESS }}
+      EMAIL_PASSWORD: ${{ secrets.EMAIL_PASSWORD }}
+      EMAIL_TO: ${{ secrets.EMAIL_TO }}
+      MAIL_FROM: ${{ secrets.MAIL_FROM }}
+
+    steps:
+      - name: Plan
+        id: plan
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_POST: ${{ inputs.post || 'auto' }}
+          INPUT_FORCE: ${{ inputs.force && '1' || '0' }}
+          INPUT_OPTION: ${{ inputs.option }}
+          # _id della tierlist: Main Expansion (English)
+          TIERLIST_ID_EN: 6a9fe876bd29bfbb7e455276
+        run: |
+          set -euo pipefail
+          post="$INPUT_POST"
+          option="$INPUT_OPTION"
+          if ! [[ "$option" =~ ^[A-Za-z0-9_]*$ ]]; then
+            echo "Invalid option: $option" >&2
+            exit 1
+          fi
+
+          if [ "$post" != "auto" ]; then
+            # un solo post scelto a mano: force e option valgono solo per lui
+            force="$INPUT_FORCE"
+            case "$post" in
+              market_insight)  echo "MARKET_INSIGHT_PRICE_BAND=${option:-auto}" >> "$GITHUB_ENV" ;;
+              monday_rotation) echo "MONDAY_POST=${option:-auto}" >> "$GITHUB_ENV" ;;
+              sealed_tierlist) echo "SEALED_TIERLIST_KIND=${option:-auto}" >> "$GITHUB_ENV" ;;
+              set_heatmap)     echo "SET_HEATMAP_PERIOD=${option:-30d}" >> "$GITHUB_ENV" ;;
+              tierlist)
+                if [ -n "$option" ] && ! [[ "$option" =~ ^[0-9a-f]{24}$ ]]; then
+                  echo "Invalid tierlist _id: $option" >&2
+                  exit 1
+                fi
+                echo "TIERLIST_ID=${option:-$TIERLIST_ID_EN}" >> "$GITHUB_ENV" ;;
+              *)
+                if [ -n "$option" ]; then
+                  echo "Option '$option' ignored: $post has no parameter"
+                fi ;;
+            esac
+            posts="$post"
+          else
+            force=0
+            if [ "$EVENT_NAME" = "schedule" ] && [ "$(date -u +%-H)" -ge 14 ]; then
+              # cron di riserva partito con ore di ritardo: troppo tardi per la pubblicazione delle 15:47 UTC
+              echo "Backup cron started at $(date -u +%H:%M) UTC, too late for today's drafts: nothing to do"
+              echo "posts=" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+
+            # anti-duplicati: un solo giro auto al giorno (cron-job.org, sue ripetizioni, cron di riserva). Conta solo i
+            # giri creati prima di questo, cosi' fra due giri quasi contemporanei va avanti il primo.
+            earlier=$(gh run list -R "$GITHUB_REPOSITORY" --workflow "OnePiece - IG - Generate.yml" \
+              --created ">=$(date -u +%F)" --limit 100 --json databaseId,displayTitle,conclusion \
+              --jq "[.[] | select(.databaseId < $GITHUB_RUN_ID and (.displayTitle | endswith(\"(auto)\")) and .conclusion != \"cancelled\")] | length")
+            if [ "$earlier" -gt 0 ]; then
+              echo "An auto run already started today ($earlier found): nothing to do"
+              echo "posts=" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+
+            dow=$(TZ=Europe/Rome date +%u)
+            day=$(TZ=Europe/Rome date +%-d)
+            month=$(TZ=Europe/Rome date +%-m)
+            case "$dow" in
+              1) posts="monday_rotation" ;;
+              2) posts="cards_tierlist" ;;
+              3) posts="market_insight" ;;
+              4) posts="predictions sealed_tierlist set_insight predictions_recap" ;;
+              5) posts="educational" ;;
+              6) posts="grade_or_not pop_report cards_tierlist" ;;
+              7)
+                posts="record_sale set_heatmap"
+                # la Tierlist dei set non ha un controllo nello script: solo la 2a domenica (giorno 8-14) dei mesi dispari
+                if [ "$day" -ge 8 ] && [ "$day" -le 14 ] && [ $((month % 2)) -eq 1 ]; then
+                  posts="$posts tierlist"
+                fi ;;
+            esac
+            echo "TIERLIST_ID=$TIERLIST_ID_EN" >> "$GITHUB_ENV"
+            echo "SET_HEATMAP_PERIOD=30d" >> "$GITHUB_ENV"
+          fi
+
+          for name in CARDS_TIERLIST GRADE_OR_NOT POP_REPORT PREDICTIONS PREDICTIONS_RECAP RECORD_SALE SET_HEATMAP SET_INSIGHT; do
+            echo "${name}_FORCE=$force" >> "$GITHUB_ENV"
+          done
+          echo "Posts: $posts (force=$force)"
+          echo "posts=,${posts// /,}," >> "$GITHUB_OUTPUT"
+
+      - name: Checkout repo
+        if: steps.plan.outputs.posts != ''
+        uses: actions/checkout@v4
+
+      - name: Checkout private providers repo
+        if: steps.plan.outputs.posts != ''
+        uses: actions/checkout@v4
+        with:
+          repository: gregorysirtoli/OPCG_Script_Private
+          token: ${{ secrets.PROVIDERS_TOKEN }}
+          path: private_providers
+
+      - name: Setup Python
+        if: steps.plan.outputs.posts != ''
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install dependencies
+        id: deps
+        if: steps.plan.outputs.posts != ''
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -r requirements.txt
+          npm install -g @anthropic-ai/claude-code
+
+      # Un passo per post: se uno fallisce gli altri del giorno girano lo stesso (!cancelled()) e il job finisce in errore.
+      # Ogni script manda gia' la sua mail di errore.
+
+      - name: Monday Rotation
+        if: ${{ !cancelled() && steps.deps.outcome == 'success' && contains(steps.plan.outputs.posts, ',monday_rotation,') }}
+        run: python -m src.instagram.monday_rotation
+
+      - name: Market Insight
+        if: ${{ !cancelled() && steps.deps.outcome == 'success' && contains(steps.plan.outputs.posts, ',market_insight,') }}
+        run: python -m src.instagram.market_insight
+
+      - name: Predictions
+        if: ${{ !cancelled() && steps.deps.outcome == 'success' && contains(steps.plan.outputs.posts, ',predictions,') }}
+        run: python -m src.instagram.predictions
+
+      - name: Sealed Tierlist
+        if: ${{ !cancelled() && steps.deps.outcome == 'success' && contains(steps.plan.outputs.posts, ',sealed_tierlist,') }}
+        run: python -m src.instagram.sealed_tierlist
+
+      - name: Set Insight
+        if: ${{ !cancelled() && steps.deps.outcome == 'success' && contains(steps.plan.outputs.posts, ',set_insight,') }}
+        run: python -m src.instagram.set_insight
+
+      - name: Prediction Check
+        if: ${{ !cancelled() && steps.deps.outcome == 'success' && contains(steps.plan.outputs.posts, ',predictions_recap,') }}
+        run: python -m src.instagram.predictions_recap
+
+      - name: Educational
+        if: ${{ !cancelled() && steps.deps.outcome == 'success' && contains(steps.plan.outputs.posts, ',educational,') }}
+        run: python -m src.instagram.educational
+
+      - name: Grade It or Not
+        if: ${{ !cancelled() && steps.deps.outcome == 'success' && contains(steps.plan.outputs.posts, ',grade_or_not,') }}
+        run: python -m src.instagram.grade_or_not
+
+      - name: Pop Report
+        if: ${{ !cancelled() && steps.deps.outcome == 'success' && contains(steps.plan.outputs.posts, ',pop_report,') }}
+        run: python -m src.instagram.pop_report
+
+      - name: Top Cards (cards tierlist)
+        if: ${{ !cancelled() && steps.deps.outcome == 'success' && contains(steps.plan.outputs.posts, ',cards_tierlist,') }}
+        run: python -m src.instagram.cards_tierlist
+
+      - name: Record Sale
+        if: ${{ !cancelled() && steps.deps.outcome == 'success' && contains(steps.plan.outputs.posts, ',record_sale,') }}
+        run: python -m src.instagram.record_sale
+
+      - name: Set Heatmap
+        if: ${{ !cancelled() && steps.deps.outcome == 'success' && contains(steps.plan.outputs.posts, ',set_heatmap,') }}
+        run: python -m src.instagram.set_heatmap
+
+      - name: Tierlist (sets)
+        if: ${{ !cancelled() && steps.deps.outcome == 'success' && contains(steps.plan.outputs.posts, ',tierlist,') }}
+        run: python -m src.instagram.tierlist
+
+      - name: Top Mover (big pump)
+        if: ${{ !cancelled() && steps.deps.outcome == 'success' && contains(steps.plan.outputs.posts, ',big_pump,') }}
+        run: python -m src.instagram.big_movement --movement pump
+
+      - name: Top Drop (big dump)
+        if: ${{ !cancelled() && steps.deps.outcome == 'success' && contains(steps.plan.outputs.posts, ',big_dump,') }}
+        run: python -m src.instagram.big_movement --movement dump
+
+      - name: Market Movers
+        if: ${{ !cancelled() && steps.deps.outcome == 'success' && contains(steps.plan.outputs.posts, ',market_movers,') }}
+        run: python -m src.instagram.market_movers
